@@ -33,7 +33,8 @@ test('native metadata: parallel/nested tool context, exact joins, first token, p
   await h.emit('before_provider_request', { payload: {} });
   await h.emit('message_update', { assistantMessageEvent: { type: 'thinking_delta', contentIndex: 0, delta: 'THINKING_SEEDED_NEGATIVE' } });
   await h.emit('message_update', { assistantMessageEvent: { type: 'text_delta', contentIndex: 0, delta: 'STREAM_SEEDED_NEGATIVE' } });
-  await h.emit('message_end', { message: assistantMessage() });
+  await h.emit('message_end', { message: assistantMessage({ rawStopReason: 'tool_calls',
+    usage: { ...assistantMessage().usage, imageOutput: 0 } }) });
   for (const [toolCallId, parentToolCallId] of [['a', null], ['b', null], ['a/1', 'a']]) {
     await h.emit('tool_execution_start', { toolCallId, parentToolCallId, toolName: 'bash' });
   }
@@ -70,14 +71,60 @@ test('native metadata: parallel/nested tool context, exact joins, first token, p
   assert.equal(models[1].data.firstDeltaKind, 'thinking_delta');
   assert.ok(models[1].data.firstDeltaMs >= 0);
   assert.equal(models[1].data.totalTokens, 6);
+  assert.equal(models[1].data.usagePresent, true);
+  assert.equal(models[1].data.rawStopReason, 'tool_calls');
+  assert.equal(models[1].data.imageOutputTokens, 0, 'native optional breakdown may explicitly report zero');
+  const rateLimits = rows.filter(r => r.event === 'pi.provider.rate_limit');
+  assert.equal(rateLimits.length, 1);
+  assert.equal(rateLimits[0].span, models[0].span);
+  assert.deepEqual(rateLimits[0].data, { provider: 'fixture', status: 429, retryAfterSeconds: 0,
+    quotaKind: null, resetAtMs: null, utilization: null, window: null });
+  assert.equal(rows.some(r => r.event === 'pi.provider.retry'), false, 'a 429 and a next request are not retry evidence');
   assert.equal(rows.filter(r => r.event === 'pi.model.first_token').length, 1, 'one point, not one per delta');
   const agent = ends.find(r => r.event === 'pi.agent'), run = ends.find(r => r.event === 'run');
   assert.equal(agent.data.summary.toolCount, 3);
   assert.equal(agent.data.summary.toolsByName.bash.calls, 3);
   assert.equal(agent.data.summary.nestedToolCount, 1);
   assert.equal(agent.data.summary.usage.totalTokens, 6);
-  assert.equal(run.data.cancelledAtQuit, 0);
+  assert.equal(run.data.unknownAtQuit, 0);
+  assert.ok(!rows.some(r => r.event === 'pi.tool.ambiguous'), 'unique top-level delivery joins; nested tools need no separate result');
   assert.ok(ends.filter(r => r.event === 'pi.tool').every(r => r.data.truncated === true && r.data.structuredTruncated === false && r.data.fullOutputPathPresent === true));
+});
+
+test('no usage and ambiguous zero usage do not create zero-token reports', async t => {
+  const { dir, h } = await open(t, 'wt-missing-usage-');
+  await h.emit('agent_start');
+  await h.emit('turn_start');
+  for (const usage of [undefined, { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0 }]) {
+    await h.emit('before_provider_request', { payload: {} });
+    await h.emit('message_end', { message: assistantMessage({ usage, stopReason: 'error' }) });
+  }
+  await h.emit('session_shutdown', { reason: 'quit' });
+  const rows = readRows(dir);
+  const models = rows.filter(r => r.event === 'pi.model' && r.state === 'end');
+  assert.deepEqual(models.map(r => [r.data.usagePresent, r.data.totalTokens]), [[false, null], [null, null]]);
+  assert.equal(rows.find(r => r.event === 'run' && r.state === 'end').data.summary.assistantUsage.totalTokens, null);
+});
+
+test('ambiguous tool delivery does not replace the independently observed execution outcome', async t => {
+  const { dir, h } = await open(t, 'wt-ambiguous-');
+  await h.emit('agent_start');
+  await h.emit('turn_start');
+  for (const id of ['absent', 'duplicate', 'joined']) {
+    await h.emit('tool_execution_start', { toolCallId: id, toolName: 'fixture' });
+    await h.emit('tool_execution_end', { toolCallId: id, toolName: 'fixture', isError: false, result: {} });
+  }
+  for (const [entry, id] of [['d1', 'duplicate'], ['d2', 'duplicate'], ['j1', 'joined']]) {
+    h.entries.set(entry, { message: { role: 'toolResult', toolCallId: id } });
+  }
+  await h.emit('turn_end', { message: assistantMessage(), messageEntryId: 'm',
+    outcome: 'completed', toolResultEntryIds: ['d1', 'd2', 'j1'] });
+  await h.emit('session_shutdown', { reason: 'quit' });
+  const rows = readRows(dir);
+  const points = rows.filter(r => r.event === 'pi.tool.ambiguous');
+  assert.deepEqual(points.map(r => r.data.toolCallId), ['absent', 'duplicate']);
+  assert.ok(points.every(r => r.data.assistantEntryId === 'm' && r.data.reason === 'no_unique_native_result_entry'
+    && rows.some(end => end.span === r.data.toolSpanId && end.outcome === 'ok')));
 });
 
 test('user entry joined by object identity, never by text; steered input left unjoined', async t => {
@@ -237,7 +284,7 @@ test('nested codemode skill reads carry the real enclosing call id', async t => 
   await h.emit('session_shutdown', { reason: 'quit' });
 });
 
-test('interrupted quit ends open spans cancelled with no invented snapshot event', async t => {
+test('interrupted quit ends open spans unknown with no invented snapshot event', async t => {
   const { dir, h } = await open(t, 'wt-quit-');
   await h.emit('before_agent_start', { messageType: 'user' });
   await h.emit('agent_start', {});
@@ -250,10 +297,13 @@ test('interrupted quit ends open spans cancelled with no invented snapshot event
   const ends = new Map(rows.filter(r => r.state === 'end').map(r => [r.span, r]));
   const workSpans = openSpans.filter(s => s.event !== 'run');
   assert.ok(workSpans.length >= 3, 'agent, turn and tool spans opened');
-  for (const s of workSpans) assert.equal(ends.get(s.span)?.outcome, 'cancelled', s.event);
+  for (const s of workSpans) {
+    assert.equal(ends.get(s.span)?.outcome, 'unknown', s.event);
+    assert.equal(ends.get(s.span)?.data.atQuit, true, s.event);
+  }
   assert.ok(!rows.some(r => r.event === 'session.shutdown'), 'no foreign lifecycle snapshot point');
   const runEnd = rows.find(r => r.event === 'run' && r.state === 'end');
-  assert.equal(runEnd.data.cancelledAtQuit, workSpans.length);
+  assert.equal(runEnd.data.unknownAtQuit, workSpans.length);
   assert.equal(runEnd.outcome, 'ok');
 });
 
@@ -286,6 +336,25 @@ test('session replacement rotates to a linked run file and keeps one active run'
   assert.ok(runs.every(r => r.end && r.start.data.sessionId), 'both runs paired with session ids');
 });
 
+test('quit drains the previous writer even if the replacement sink failed to open', async t => {
+  const { dir, h } = await open(t, 'wt-failed-rotation-');
+  const span = trace.startSpan('pi.tool');
+  await h.emit('session_shutdown', { reason: 'new' });
+  const file = join(dir, 'not-a-directory');
+  writeFileSync(file, 'fixture');
+  process.env.FLATTRACE_DIR = join(file, 'traces');
+  h.ctx.sessionId = 'new-session';
+  await h.emit('session_start', { reason: 'new' });
+  assert.equal(trace.currentWriter(), null);
+  assert.ok(!readRows(dir).some(r => r.event === 'run' && r.state === 'end'));
+  await h.emit('session_shutdown', { reason: 'quit' });
+  const rows = readRows(dir);
+  const end = rows.find(r => r.span === span && r.state === 'end');
+  assert.equal(end.outcome, 'unknown');
+  assert.equal(end.data.atQuit, true);
+  assert.equal(rows.find(r => r.event === 'run' && r.state === 'end').data.unknownAtQuit, 1);
+});
+
 test('detectors wrap calls in annotate spans; refusal and error recorded; close never waits', async t => {
   // Detectors register at load, before the writer opens: register first.
   const preDir = testDir(t, 'wt-detectors-');
@@ -310,7 +379,7 @@ test('detectors wrap calls in annotate spans; refusal and error recorded; close 
   await h.emit('message_end', { message: assistantMessage() });
   h.entries.set('m1', { id: 'm1', message: { role: 'assistant', content: 'ENTRY_SEEDED_NEGATIVE' } });
   await h.emit('turn_end', { message: assistantMessage(), messageEntryId: 'm1', toolResultEntryIds: [], outcome: 'completed', continue: false, entries: [] });
-  await new Promise(resolve => setTimeout(resolve, 100));
+  await new Promise(resolve => setImmediate(resolve));
   let rows = readRows(dir);
   const annotates = rows.filter(r => r.event === 'annotate' && r.state === 'end');
   const ended = outcome => annotates.filter(r => r.outcome === outcome).map(r => r.data.detector.name);
@@ -347,15 +416,18 @@ test('detectors wrap calls in annotate spans; refusal and error recorded; close 
   assert.equal(verdicts[0].data.span, turnSpan);
   assert.ok(!('targetEntryId' in verdicts[0].data));
   assert.doesNotMatch(JSON.stringify(rows), /ENTRY_SEEDED_NEGATIVE/, 'entry bytes hashed, never stored');
-  // Quit while the model call is still in flight: cancelled, close returns now.
+  // Quit while the model call is still in flight: unknown, close returns now.
   await h.emit('agent_end', { messages: [assistantMessage()] });
   await h.emit('session_shutdown', { reason: 'quit' });
   releaseModel();
-  await new Promise(resolve => setTimeout(resolve, 100));
+  await new Promise(resolve => setImmediate(resolve));
   rows = readRows(dir);
-  const slow = rows.filter(r => r.event === 'annotate' && r.data.detector?.name === 'slow-model');
+  const slowStart = rows.find(r => r.event === 'annotate' && r.state === 'start' && r.data.detector?.name === 'slow-model');
+  assert.ok(slowStart);
+  const slow = rows.filter(r => r.span === slowStart.span);
   assert.equal(slow.filter(r => r.state === 'end').length, 1);
-  assert.equal(slow.find(r => r.state === 'end').outcome, 'cancelled');
+  assert.equal(slow.find(r => r.state === 'end').outcome, 'unknown');
+  assert.equal(slow.find(r => r.state === 'end').data.atQuit, true);
 });
 
 test('unjoined idle provider hooks do not invent a span; usage stays unknown', async t => {

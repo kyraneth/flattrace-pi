@@ -1,11 +1,11 @@
 // Writer singleton contracts: off switch, same-version reuse, rotation links,
-// quit cancellation, conflicting registration refused.
+// quit evidence, descriptor ownership, and competing evaluation refused.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync, readdirSync } from 'node:fs';
+import { readFileSync, readdirSync, renameSync, writeFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import * as trace from '../lib/writer-state.mjs';
-import { testDir, savedEnv } from './harness.mjs';
+import { testDir, savedEnv, harness } from './harness.mjs';
 
 const rows = dir => readdirSync(dir).filter(f => f.endsWith('.jsonl')).flatMap(f =>
   readFileSync(join(dir, f), 'utf8').trim().split('\n').filter(Boolean).map(JSON.parse));
@@ -33,7 +33,7 @@ test('off: unset DIR and level 0 perform no I/O, open no writer, start no span',
   process.env = saved;
 });
 
-test('same-version second evaluation reuses the writer; conflicting slot throws', async t => {
+test('same-version evaluation reuses the writer; incompatible copy diagnoses without opening', async t => {
   const dir = testDir(t, 'ws-reuse-');
   savedEnv(t);
   process.env.FLATTRACE_DIR = dir;
@@ -52,10 +52,16 @@ test('same-version second evaluation reuses the writer; conflicting slot throws'
   // A conflicting occupant reports a conflict and opens no second writer.
   const slot = Symbol.for('flattrace.pi.process');
   const held = globalThis[slot];
-  globalThis[slot] = { abi: 999, tool: 'flattrace-pi', version: '9.9.9' };
+  const incumbent = { ...held, abi: 999, version: '9.9.9' };
+  globalThis[slot] = incumbent;
   try {
-    await assert.rejects(import('../lib/writer-state.mjs?conflict=1'), error =>
-      error.message.includes(`9.9.9 conflicts with ${trace.RECORDER_VERSION}`));
+    const refused = await import('../lib/writer-state.mjs?conflict=1');
+    assert.equal(refused.ownsRecorderSlot, false);
+    assert.equal(refused.ensureTrace(), null);
+    assert.equal(globalThis[slot], incumbent);
+    assert.equal(files(dir).length, 1);
+    assert.deepEqual(rows(dir).find(r => r.event === 'pi.trace.diagnostic')?.data,
+      { code: 'recorder_conflict', activeVersion: '9.9.9', refusedVersion: trace.RECORDER_VERSION });
   } finally {
     globalThis[slot] = held;
   }
@@ -75,12 +81,17 @@ test('rotation opens a linked run file; old run drains then closes', async t => 
   assert.ok(first);
   const openSpan = trace.startSpan('pi.agent', { sessionId: 's1' });
   assert.ok(openSpan);
+  // An inherited child context must neither leak into /new nor be erased.
+  const inherited = first.traceparent(first.root);
+  process.env.FLATTRACE_TRACEPARENT = inherited;
   const { writer: second, previous, previousRun } = trace.rotateTrace({ sessionId: 's2', previousSessionId: 's1' });
+  assert.equal(process.env.FLATTRACE_TRACEPARENT, inherited);
   assert.ok(second);
   assert.equal(previous, first);
   assert.deepEqual(previousRun, { trace: first.trace, run: first.run });
   assert.notEqual(second.run, first.run);
-  assert.equal(second.trace, first.trace, 'same process trace');
+  assert.notEqual(second.trace, first.trace, 'new session has its own trace');
+  assert.equal(second.parent, null);
   assert.deepEqual(files(dir).length, 2, 'two files open only during drain');
   // New spans route to the new run; the old run takes none. An explicit
   // parent from the drained run falls back to the new root, never to a
@@ -94,7 +105,6 @@ test('rotation opens a linked run file; old run drains then closes', async t => 
   // Draining the old run's last span closes it with a paired run end.
   trace.endSpan(openSpan, 'ok');
   assert.deepEqual(files(dir).length, 2, 'old file stays, now closed');
-  await new Promise(resolve => setTimeout(resolve, 50));
   const quit = trace.shutdownTrace('ok', { summary: 'test' }, true);
   assert.ok(quit);
   const secondRows = rows(dir).filter(r => r.run === second.run);
@@ -109,7 +119,7 @@ test('rotation opens a linked run file; old run drains then closes', async t => 
   trace.resetTrace();
 });
 
-test('quit ends open spans cancelled and closes with a count', t => {
+test('quit ends only unobserved completions unknown and closes with a count', t => {
   const dir = testDir(t, 'ws-quit-');
   savedEnv(t);
   process.env.FLATTRACE_DIR = dir;
@@ -119,16 +129,83 @@ test('quit ends open spans cancelled and closes with a count', t => {
   const writer = trace.ensureTrace({ sessionId: 's1' });
   const a = trace.startSpan('pi.agent', {});
   const b = trace.startSpan('pi.turn', {}, a);
-  assert.ok(a && b);
+  const aborted = trace.startSpan('pi.tool', {}, a);
+  assert.ok(a && b && aborted);
+  trace.endSpan(aborted, 'cancelled', { aborted: true });
   const closed = trace.shutdownTrace('ok', { summary: null }, true);
   assert.equal(closed.run, writer.run);
   const all = rows(dir);
   const ends = new Map(all.filter(r => r.state === 'end').map(r => [r.span, r]));
-  assert.equal(ends.get(a).outcome, 'cancelled');
-  assert.equal(ends.get(b).outcome, 'cancelled');
+  for (const span of [a, b]) {
+    assert.equal(ends.get(span).outcome, 'unknown');
+    assert.equal(ends.get(span).data.atQuit, true);
+  }
+  assert.equal(ends.get(aborted).outcome, 'cancelled');
+  assert.equal(ends.get(aborted).data.atQuit, undefined);
   const runEnd = all.find(r => r.event === 'run' && r.state === 'end');
-  assert.equal(runEnd.data.cancelledAtQuit, 2);
+  assert.equal(runEnd.data.unknownAtQuit, 2);
   trace.resetTrace();
+});
+
+test('journal ownership follows the opened descriptor, not a substituted path', t => {
+  const dir = testDir(t, 'ws-file-identity-');
+  savedEnv(t);
+  process.env.FLATTRACE_DIR = dir;
+  delete process.env.FLATTRACE_TRACEPARENT;
+  delete process.env.FLATTRACE_LEVEL;
+  trace.resetTrace();
+  t.after(() => trace.resetTrace());
+  const w = trace.ensureTrace({ sessionId: 'session' });
+  const fromStat = path => {
+    const s = statSync(path, { bigint: true });
+    return { dev: String(s.dev), ino: String(s.ino) };
+  };
+  const moved = join(dir, 'moved.jsonl');
+  renameSync(w.path, moved);
+  writeFileSync(w.path, '{"event":"replacement"}\n');
+  const h = harness();
+  const declaration = trace.recordTraceIds(h.api, h.ctx);
+  assert.deepEqual(h.appended, [{ type: trace.TRACE_ENTRY, data: declaration }]);
+  assert.equal(declaration.path, w.path);
+  assert.deepEqual(declaration.fileIdentity, fromStat(moved));
+  assert.notDeepEqual(declaration.fileIdentity, fromStat(w.path));
+  assert.equal(declaration.span, w.root);
+  assert.equal(declaration.traceparent, w.traceparent(w.root));
+  const start = rows(dir).filter(r => r.event === 'run' && r.state === 'start');
+  assert.equal(start.length, 1);
+  assert.equal(start[0].data.process.pid, process.pid);
+  assert.ok(start[0].data.process.host);
+  assert.deepEqual(declaration.process, start[0].data.process);
+  assert.equal(start[0].data.fileIdentity, undefined);
+});
+
+test('destination lookup includes off-branch entries but never adopts a copied or mismatched context', t => {
+  const dir = testDir(t, 'ws-destination-');
+  savedEnv(t);
+  process.env.FLATTRACE_DIR = dir;
+  delete process.env.FLATTRACE_TRACEPARENT;
+  delete process.env.FLATTRACE_LEVEL;
+  trace.resetTrace();
+  t.after(() => trace.resetTrace());
+  const h = harness();
+  const w = trace.ensureTrace({ sessionId: h.ctx.sessionId });
+  const d = trace.recordTraceIds(h.api, h.ctx);
+  h.ctx.sessionManager.getEntries = () => [{ type: 'custom', customType: trace.TRACE_ENTRY, data: d },
+    { type: 'custom', customType: trace.TRACE_ENTRY, data: { ...d, sessionId: 'copied-ancestor' } }];
+  assert.equal(trace.destinationRun(h.ctx.sessionManager).traceparent, d.traceparent);
+  const legacy = { ...d, traceparent: undefined, span: undefined };
+  h.ctx.sessionManager.getEntries = () => [{ type: 'custom', customType: trace.TRACE_ENTRY, data: legacy }];
+  const inherited = w.traceparent();
+  process.env.FLATTRACE_TRACEPARENT = inherited;
+  const { writer } = trace.rotateTrace({ reason: 'resume', destination: trace.destinationRun(h.ctx.sessionManager) });
+  assert.notEqual(writer.trace, w.trace);
+  assert.equal(writer.parent, null);
+  assert.equal(process.env.FLATTRACE_TRACEPARENT, inherited);
+  const all = rows(dir);
+  assert.deepEqual(all.find(r => r.run === writer.run && r.event === 'run').data.links,
+    [{ relation: 'continues_session', trace: w.trace, run: w.run }]);
+  assert.ok(all.some(r => r.data.code === 'destination_context_unavailable'));
+  assert.ok(all.some(r => r.run === w.run && r.event === 'run' && r.state === 'end'), 'idle old run closed at rotation');
 });
 
 test('disabled sink latches: malformed inherited context warns once and stays null', t => {

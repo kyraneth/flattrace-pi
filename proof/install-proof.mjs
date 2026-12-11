@@ -4,7 +4,7 @@
 // Set FLATTRACE_PYTHON to the Python executable with the flattrace checker.
 import assert from 'node:assert/strict';
 import { spawn, spawnSync, execFileSync } from 'node:child_process';
-import { mkdirSync, readFileSync, readdirSync, realpathSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, readdirSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -105,6 +105,19 @@ const annotation = rows.find(r => r.event === 'annotation');
 assert.equal(annotation?.data.label, 'package-loaded');
 assert.equal(annotation.data.target.trace, rows[0].trace);
 assert.equal(annotation.data.target.run, rows[0].run);
+const sessionDir = join(root, 'sessions');
+const journals = readdirSync(sessionDir).filter(p => p.endsWith('.jsonl'));
+assert.equal(journals.length, 1, 'one native journal');
+const journalPath = join(sessionDir, journals[0]);
+const journal = readFileSync(journalPath, 'utf8').trim().split('\n').map(JSON.parse);
+const declaration = journal.find(e => e.type === 'custom' && e.customType === 'flattrace-pi/v1')?.data;
+const stat = statSync(tracePath, { bigint: true });
+assert.equal(declaration?.path, tracePath);
+for (const key of ['trace', 'run', 'span']) assert.equal(declaration[key], rows[0][key]);
+assert.equal(declaration.sessionId, journal[0].id);
+assert.deepEqual(declaration.fileIdentity, { dev: String(stat.dev), ino: String(stat.ino) });
+assert.deepEqual(declaration.process, rows[0].data.process);
+assert.equal(declaration.process.pid, rows[0].data.pid);
 const vocabularies = [join(installed, 'flattrace-events.json'),
   join(prefix, 'node_modules', 'flattrace', 'schema', 'conventions-events.json')];
 command(process.env.FLATTRACE_PYTHON, ['-m', 'flattrace', 'check', tracePath,
@@ -112,6 +125,6 @@ command(process.env.FLATTRACE_PYTHON, ['-m', 'flattrace', 'check', tracePath,
 const summary = { installed, packageVersion: JSON.parse(readFileSync(join(installed, 'package.json'))).version,
   piVersion: JSON.parse(readFileSync(join(piRoot, 'package.json'))).version,
   settings: JSON.parse(readFileSync(settingsFile)), exit: result,
-  toolCalls: calls.length, tracePath, annotation: annotation.data, vocabularies };
+  toolCalls: calls.length, tracePath, journalPath, declaration, annotation: annotation.data, vocabularies };
 writeFileSync(join(root, 'result.json'), JSON.stringify(summary, null, 2));
 console.log(JSON.stringify(summary, null, 2));

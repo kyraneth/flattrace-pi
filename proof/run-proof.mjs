@@ -1,6 +1,6 @@
 // Live-proof driver: drives one headless Pi process over RPC through ordinary
-// tool activity, a skill expansion, an optional late-registration probe, and
-// /new. Usage: node run-proof.mjs <a|b>  (a = bare, b = extension point).
+// tool activity, a skill expansion, /new, and (run b) load-order registration,
+// /fork and resume. Usage: node run-proof.mjs <a|b>  (a = bare, b = extension point).
 // Outputs (kept under the proof root): profile/, sessions/, traces/,
 // <run>-result.json.
 import { spawn, execFileSync } from 'node:child_process';
@@ -41,7 +41,7 @@ const workspaceFile = join(outRoot, 'workspace.txt');
 writeFileSync(workspaceFile, 'proof workspace content\n');
 
 const extensions = [join(repo, 'extensions', 'flattrace-pi.js'), join(repo, 'proof', 'fixture-provider.mjs')];
-if (run === 'b') extensions.push(join(repo, 'proof', 'second-extension.mjs'));
+if (run === 'b') extensions.unshift(join(repo, 'proof', 'second-extension.mjs'));
 writeFileSync(join(profile, 'settings.json'), JSON.stringify({
   packages: [],
   extensions,
@@ -79,6 +79,7 @@ const env = { ...process.env, PI_CODING_AGENT_DIR: profile, PI_OFFLINE: '1',
   PROOF_WORKSPACE_FILE: workspaceFile,
   PROOF_SKILL_FILE: skillFile,
   PROOF_SECOND_VOCAB: join(repo, 'proof', 'second-ext', 'events.json'),
+  PROOF_QUEUE_GRADER: run === 'b' ? '1' : '',
   PROOF_CONV_VOCAB: join(repo, 'node_modules', 'flattrace', 'schema', 'conventions-events.json'),
   PROOF_LATE_VOCAB: join(repo, 'proof', 'late-events.json'),
   PROOF_CHILD_SCRIPT: join(repo, 'proof', 'child-run.mjs'),
@@ -128,13 +129,22 @@ const command = obj => new Promise((resolve, reject) => {
 });
 const fail = message => { console.error(`FAIL: ${message}`); child.kill('SIGKILL'); process.exit(1); };
 
-const exit = new Promise(resolve => child.once('close', (code, signal) => resolve({ code, signal })));
+let closing = false;
+const exit = new Promise(resolve => child.once('close', (code, signal) => {
+  if (!closing) fail(`Pi exited before the expected RPC boundary: code=${code} signal=${signal}`);
+  resolve({ code, signal });
+}));
 child.once('error', error => fail(`spawn: ${error.message}`));
 
+const requireCommand = async cmd => {
+  const response = await command(cmd);
+  if (!response.success || response.data?.cancelled) fail(`${cmd.type} failed: ${JSON.stringify(response)}`);
+  return response.data;
+};
 const prompt = async text => {
-  const response = await command({ type: 'prompt', message: text });
-  if (!response.success) fail(`prompt rejected: ${JSON.stringify(response)}`);
-  await waitSettled();
+  const settled = waitSettled();
+  await requireCommand({ type: 'prompt', message: text });
+  await settled;
 };
 
 await prompt('TOOLS: run ordinary tool activity on the workspace');
@@ -146,10 +156,18 @@ const skillOrigBytes = readFileSync(skillFile);
 writeFileSync(join(tmp, 'skill-orig.md'), skillOrigBytes);
 writeFileSync(skillFile, '---\nname: demo\ndescription: A proof-only skill, rewritten after load.\n---\n\n# demo\nRewritten after the expansion was persisted.\n');
 if (run === 'b') await prompt('LATE: probe the registration boundary');
+const firstSession = await requireCommand({ type: 'get_state' });
 const beforeNew = events.filter(e => e.type === 'agent_settled').length;
-const newSession = await command({ type: 'new_session' });
-if (!newSession.success) fail(`new_session rejected: ${JSON.stringify(newSession)}`);
+await requireCommand({ type: 'new_session' });
 await prompt('SECOND: confirm the new session works');
+if (run === 'b') {
+  const fork = await requireCommand({ type: 'get_fork_messages' });
+  await requireCommand({ type: 'fork', entryId: fork.messages[0].entryId });
+  await prompt('FORK: confirm the fork has independent work');
+  await requireCommand({ type: 'switch_session', sessionPath: firstSession.sessionFile });
+  await prompt('RESUME: confirm continuing the original session');
+}
+closing = true;
 child.stdin.end();
 const result = await exit;
 

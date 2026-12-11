@@ -5,6 +5,16 @@
       "kind": "span",
       "fields": {}
     },
+    "pi.trace.diagnostic": {
+      "kind": "point",
+      "fields": {
+        "code": "Recorder health code: recorder_conflict, pending_registration_refused, opened_file_identity_unavailable, or destination_context_unavailable",
+        "kind": "Refused registration kind, when applicable",
+        "activeVersion": "Incumbent recorder version for a conflict, or null",
+        "refusedVersion": "Second recorder version for a conflict",
+        "previousRun": "Destination run whose journal lacks usable parent context"
+      }
+    },
     "pi.trace.undeclared": {
       "kind": "point",
       "fields": {
@@ -107,6 +117,9 @@
         "responseModel": "Reported physical response model or null",
         "providerThinkingLevel": "Reported native provider effort or null",
         "stopReason": "Normalized native stop reason or null",
+        "rawStopReason": "Provider-native stop reason when exposed by Pi, otherwise null",
+        "usagePresent": "True when normalized usage is distinguishable from defaults; false for no usage fields, null for all-zero placeholders or no completion",
+        "imageOutputTokens": "Provider-reported image output split (a subset of output), or null when absent",
         "endTurn": "Provider end-turn flag or null",
         "diagnosticCount": "Diagnostics count; entries/prose excluded",
         "nativeTimestampMs": "Native request timestamp (Unix ms), never used to calculate elapsed duration",
@@ -174,6 +187,18 @@
         "responseHeaderCount": "Header count only",
         "retryAfterSeconds": "Parsed RFC9110 server Retry-After delay (s) when safe integer; not an actual retry",
         "retryAfterHttpDatePresent": "Valid HTTP-date Retry-After hint present (boolean); value excluded"
+      }
+    },
+    "pi.provider.rate_limit": {
+      "kind": "point",
+      "fields": {
+        "provider": "Exposed stream provider, or selected provider when a physical provider is unavailable",
+        "status": "Observed HTTP 429 on a request correlated to the current model span",
+        "retryAfterSeconds": "Numeric Retry-After server hint (s) or null; no retry is asserted",
+        "window": "Quota window; null because the Pi hook supplies no normalized quota metadata",
+        "resetAtMs": "Quota reset time (Unix ms); null, not inferred from Retry-After",
+        "utilization": "Quota utilization; null when unknown",
+        "quotaKind": "Quota kind; null when unknown"
       }
     },
     "pi.model.first_token": {
@@ -267,6 +292,16 @@
         "process": "This Node process residence during the call; same units, scopes and null fields as run.process"
       }
     },
+    "pi.tool.ambiguous": {
+      "kind": "point",
+      "fields": {
+        "toolCallId": "Native top-level call ID with an observed execution end",
+        "toolName": "Reported tool name",
+        "toolSpanId": "Observed execution span ID or null",
+        "assistantEntryId": "Owning turn's native assistant entry ID when observed, or null",
+        "reason": "Delivery evidence unavailable: no unique journal result entry, or no native turn_end observed before agent end/shutdown. Does not assert failure or non-delivery."
+      }
+    },
     "pi.tool.unstarted": {
       "kind": "point",
       "fields": {
@@ -355,7 +390,7 @@
         "sessionId": "Native session ID this bind observes (unitless)",
         "previousSessionId": "Session ID previously bound in this process, or null on the first bind",
         "reason": "Native session_start reason (startup/reload/new/resume/fork) or null",
-        "runLinked": "Whether this bind opened a new run file linked to the previous run, or continued the current run"
+        "runLinked": "Whether the newly opened run has an explicit lifecycle link to a prior run"
       }
     },
     "pi.skill.read": {

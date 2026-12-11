@@ -1,6 +1,6 @@
 {
   "name": "flattrace-pi",
-  "version": "0.1.2",
+  "version": "0.2.0",
   "description": "Generic Pi recorder: full flattrace tracing for any Pi session, extensible with your own event vocabulary and detectors",
   "author": "Mario Hawat <4396100+kyraneth@users.noreply.github.com>",
   "license": "MIT",
@@ -34,7 +34,7 @@
     "@earendil-works/pi-coding-agent": ">=1.4.0 <2"
   },
   "dependencies": {
-    "flattrace": "0.3.1"
+    "flattrace": "0.3.2"
   },
   "engines": {
     "node": ">=22.18.0"

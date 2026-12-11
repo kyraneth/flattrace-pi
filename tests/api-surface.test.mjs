@@ -73,6 +73,6 @@ test('package manifest carries the pi extension entry and the supported harness 
   const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
   assert.deepEqual(pkg.pi.extensions, ['./extensions/flattrace-pi.js']);
   assert.equal(pkg.peerDependencies['@earendil-works/pi-coding-agent'], '>=1.4.0 <2');
-  assert.equal(pkg.dependencies.flattrace, '0.3.1');
+  assert.equal(pkg.dependencies.flattrace, '0.3.2');
   assert.equal(pkg.type, 'module');
 });

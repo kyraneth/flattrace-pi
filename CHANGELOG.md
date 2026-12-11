@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.2.0
+
+- Require `flattrace@0.3.2`. The `flattrace-pi/v1` journal entry records the
+  opened writer's device and inode so readers can bind a run to its file.
+- Register a vocabulary, host, detector or grader before the recorder loads
+  through the pending queue. Independent `withSpan` calls now remain siblings.
+- Start new traces for new and forked sessions with explicit lineage links.
+  Resume uses the destination session's recorded context when available.
+- Record observed raw stop reasons, image-token and usage presence facts,
+  exposed HTTP rate-limit responses, and tool results with unconfirmed delivery.
+  Hidden provider transport retries are not inferred.
+- Distinguish an open span at quit from one Pi confirmed was cancelled, and
+  report a process recorder conflict without opening a second writer.
+
 ## 0.1.2
 
 - Depend on flattrace 0.3.1, the fresh release number replacing several

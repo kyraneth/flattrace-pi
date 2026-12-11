@@ -6,8 +6,9 @@ When enabled, it writes local JSONL traces of timing, causal links, journal poin
 ## Install
 
 Requirements: Pi >= 1.4.0 and < 2, Node >= 22.18 (or Pi's higher requirement).
-Pi 1.4.0 is the tested floor: the recorder depends on `agent_settled.aborted`,
-the `<skill>` block format, `parentToolCallId`, and `appendMessage` object identity.
+The release proof runs on Pi 1.8.0. The recorder depends on
+`agent_settled.aborted`, the `<skill>` block format, `parentToolCallId`, and
+`appendMessage` object identity; optional native fields vary by version.
 
 ```bash
 pi install npm:flattrace-pi
@@ -38,14 +39,22 @@ is never interrupted.
 
 ## Level 1: what it records
 
-One run file per session (`.jsonl` under `$FLATTRACE_DIR`). Envelope `tool`
-is the writing program: `flattrace-pi` by default, or the host name given to
-`configureHost` (see below). A second session in the same process (`/new`,
-`/resume`, `/fork`) opens a new run file whose start carries
-`data.links: [{relation: "continues_process", trace, run}]` pointing at the
-run it replaces. The old run takes no new spans, drains its open spans, then
-ends. At quit, spans still open end `cancelled`. Compaction and model changes
-stay in the same run. Process-level samples go to the active run.
+One active run file (`.jsonl` under `$FLATTRACE_DIR`), with a new run file on
+session replacement. Envelope `tool` is the writing program: `flattrace-pi`
+by default, or the name given to `configureHost` (see below).
+
+- `/new` and `/fork` start fresh traces with no parent span. Their run starts
+  link to the previous run via `continues_process` and `forked_from`, respectively.
+- `/resume` (or startup in a saved session) continues the destination's trace
+  via its own latest `flattrace-pi/v1` declaration; copied declarations from a
+  fork's source are ignored. A legacy declaration without a root traceparent
+  can only supply a `continues_session` link: the run starts a fresh trace and
+  reports the missing context. Starting in a new process with no destination
+  declaration may inherit `FLATTRACE_TRACEPARENT` from its caller.
+- Reload of an unchanged session reuses the active run. Replaced runs take no
+  new spans, drain existing spans and then close. Quit ends any remaining
+  spans `unknown` with `atQuit: true`; native abort evidence still ends the
+  affected work `cancelled`. Compaction and model changes don't rotate the run.
 
 Events (see `flattrace-events.json` for the exact field lists):
 
@@ -53,11 +62,23 @@ Events (see `flattrace-events.json` for the exact field lists):
   with known/missing accounting, process residence, sampling costs.
 - `pi.agent`, `pi.turn`, `pi.model` (plus `headers`, `response`,
   `first_token`, `unjoined` points), `pi.message`, `pi.tool`
-  (plus `unstarted`), `pi.compaction` (plus `unstarted`), `pi.input`,
-  `pi.inventory`, `pi.resources`, `pi.ext`.
-- `pi.session.bind` — the session id changed (or the first bind). The process
-  run outlives any one session; this is the record of which session a span
-  belongs to.
+  (plus `unstarted` and `ambiguous`), `pi.compaction` (plus `unstarted`),
+  `pi.input`, `pi.inventory`, `pi.resources`, `pi.ext`.
+- `pi.model` records `rawStopReason` and `imageOutputTokens` only when
+  available from Pi. `usagePresent` is `true` for distinguishable usage,
+  `false` for a finalized message missing numeric usage, and `null` when the
+  all-zero normalization defaults can't be distinguished from actual usage
+  or completion wasn't observed. Unknown usage isn't added as zero.
+- `pi.provider.rate_limit` — an HTTP 429 observed under a current model
+  span, with numeric `Retry-After` seconds if available. Pi's extension API
+  does not expose a generic transport-retry signal or normalized quota
+  window, reset, utilization or kind. A second request or a retry hint is
+  not itself retry evidence; no `pi.provider.retry` is emitted.
+- `pi.tool.ambiguous` — Pi reported that a top-level tool finished, but no
+  unique persisted result was confirmed at the observation boundary. This
+  does not assert that the tool failed or that the result was lost. Nested
+  calls share the enclosing tool's journal join, not their own top-level entry.
+- `pi.session.bind` — the native session ID observed at run open.
 - `pi.journal` — exact persisted entry ids. Model, tool and compaction spans
   link the entries Pi persisted for them. The admitted user prompt is joined
   by object identity after `appendMessage`: the message object extensions saw
@@ -105,9 +126,10 @@ in the vocabulary:
   Pi session id the run was opened for; turns join to spans on it),
   `level` (the effective `FLATTRACE_LEVEL`), `vocabularies` (the registered
   vocabularies actually in force: `[{tool, version, sha256}]` with the
-  SHA-256 over the exact file bytes parsed), `links` (only on a rotated
-  run: the `continues_process` pointer at the run it replaces; batch
-  detector runs instead link `annotates` at each run they labelled), `env`
+  SHA-256 over the exact file bytes parsed), `links` (when a lifecycle link
+  is known: `continues_process`, `forked_from`, or `continues_session`),
+  `process` (host, PID, Linux boot ID and process start ticks when available,
+  and display-only `startedAt`), `env`
   (harness/host facts: `harness.name`, `harness.version`, `host.name`,
   initial `gen_ai.provider.name`, `gen_ai.request.model`,
   `model.requested_effort`, and `session.start_reason` when known; unknown
@@ -118,10 +140,17 @@ in the vocabulary:
   known/missing accounting, wall timings), `process` (this Node process
   residence over the run), `processLifetimeMs` (uptime at close),
   `resourceSampling` / `inventorySampling` (collection costs),
-  `cancelledAtQuit` (open spans ended `cancelled` at quit; zero when the run
-  drained cleanly), and `outcomeScope` (the run outcome describes local
-  session shutdown, not task/model/tool success). A rotated run that drained
-  after replacement closes with a drain note instead.
+  `unknownAtQuit` (unresolved spans ended `unknown` at quit), and
+  `outcomeScope` (the run outcome describes local session shutdown, not
+  task/model/tool success). A rotated run that drained after replacement
+  closes with a drain note instead.
+- The Pi journal's custom `flattrace-pi/v1` entry binds `sessionId`, `trace`,
+  `run`, root `span`, `traceparent`, `path`, and the same `process` facts as
+  the run start. Only the journal declaration adds `fileIdentity: {dev, ino}`
+  (decimal strings from the writer's opened descriptor, not a path lookup;
+  `null` when unavailable). To verify ownership, read back the named run and
+  compare its identifiers and on-disk file identity with the declaration.
+  Process metadata does not prove which file the writer opened.
 - A check needs the union of the run's vocabularies: pass every file its
   manifest lists with repeatable `--events` (see the flattrace checker).
   An extra `--events` file the manifest does not list fails the check and is
@@ -163,7 +192,8 @@ for sharing, and review the exported data before sharing it.
 
 ## Extend it with your own vocabulary
 
-At extension load time — before the writer opens on `session_start` — call:
+At extension load time, before the writer opens on `session_start`, use
+`globalThis.__flattrace_pi` if present:
 
 ```js
 const registry = globalThis.__flattrace_pi;
@@ -171,6 +201,27 @@ registry.registerVocabulary("/path/to/your/package/your-events.json");
 registry.registerDetector({ name: "my-shape", version: "1.0.0", kind: "code", run });
 registry.registerGrader({ name: "my-grade", version: "1.0.0", kind: "code", run });
 ```
+
+If your extension loads before the recorder, it can queue the same requests
+without importing or loading the recorder itself:
+
+```js
+const key = Symbol.for('flattrace.pi.pending');
+(globalThis[key] ??= []).push(
+  { kind: 'vocabulary', path: '/path/to/your/package/your-events.json' },
+  { kind: 'host', tool: 'my-program', toolVersion: '1.2.0' }, // optional
+  { kind: 'detector', entry: { name: 'my-shape', version: '1.0.0', kind: 'code', run } },
+  { kind: 'grader', entry: { name: 'my-grade', version: '1.0.0', kind: 'code', run } },
+);
+```
+
+The queue is inert without the recorder. The recorder consumes requests at
+module load and at `session_start`, through the same validation as direct
+calls. A refused entry is diagnosed, not retried, and doesn't suppress the
+other entries. Incompatible recorder copies cannot claim a second writer;
+when the active copy supports health points, the conflicting load also
+records `pi.trace.diagnostic`. Older copies may only surface a load warning
+or error.
 
 - `registerVocabulary(path)`: registers a package-owned vocabulary file.
   The exact file bytes are hashed (SHA-256) and the pair is listed in the
@@ -211,8 +262,10 @@ const current = registry.currentSpan(); // innermost live span handle, or null
 const run = registry.currentRun(); // {trace, run}, or null when tracing is off
 ```
 
-Spans and points use `AsyncLocalStorage` context. Declare event names in
-your vocabulary first. Runtime vocabulary mistakes are fail-safe by default:
+Spans and points use `AsyncLocalStorage` context. Each `withSpan` callback
+gets its own context: nested calls inherit that callback's span, and
+concurrent calls made by the same caller are siblings. Declare event names
+in your vocabulary first. Runtime vocabulary mistakes are fail-safe by default:
 
 - Recording off (`FLATTRACE_DIR` unset or empty, level 0, or writer disabled):
   `beginSpan`, `withSpan`, `emitPoint` and `annotate*` perform no vocabulary
@@ -268,7 +321,7 @@ recorder-last, tracing-off and no-recorder cases and the independent bus fixture
   `id` across re-labels, optional `supersedes` naming the replaced
   annotation, and `detector` `{name, version, kind}` — and ends the span
   `ok`, `refused`, `error`, or `cancelled`. A call still in flight at
-  shutdown ends `cancelled`; close never waits for a detector. An
+  shutdown ends `unknown` with `atQuit: true`; close never waits for a detector. An
   unavailable model route never blocks recording: there is no dispatch
   without your `run`, and no retry of an unknown send.
 

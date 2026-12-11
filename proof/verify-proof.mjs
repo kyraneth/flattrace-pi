@@ -2,11 +2,12 @@
 //   PROOF_CHECK_RUST=/path/to/flattrace-read-linux-x64 PROOF_CHECK_PY=/path/to/python \
 //     PROOF_ROOT=/path/to/proof-root node verify-proof.mjs <a|b>
 // Checker paths come from the environment (never baked in): every trace file
-// is checked with both the 0.3.0 Rust CLI and the 0.3.0 Python checker using
+// is checked with both the flattrace Rust CLI and Python checker using
 // repeatable --events. Prints one line per claim (PASS/FAIL, checker output
 // inline) and exits nonzero on any failure.
 import { spawnSync } from 'node:child_process';
-import { readFileSync, readdirSync } from 'node:fs';
+import { readFileSync, readdirSync, statSync } from 'node:fs';
+import { isDeepStrictEqual } from 'node:util';
 import { join, resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
@@ -49,8 +50,9 @@ const startOf = f => rowsOf(f).find(r => r.event === 'run' && r.state === 'start
 const sessionFiles = traceFiles.filter(f => startOf(f)?.tool === expectedEnvelope);
 const childFiles = traceFiles.filter(f => startOf(f)?.tool === 'proof-child');
 
-claim('session run count is two, child count is ' + (run === 'b' ? 'one' : 'zero'),
-  sessionFiles.length === 2 && childFiles.length === (run === 'b' ? 1 : 0),
+const expectedRuns = run === 'b' ? 4 : 2;
+claim(`session run count is ${expectedRuns}, child count is ${run === 'b' ? 1 : 0}`,
+  sessionFiles.length === expectedRuns && childFiles.length === (run === 'b' ? 1 : 0),
   `session=[${sessionFiles.map(f => f.split('/').pop()).join(', ')}] child=[${childFiles.map(f => f.split('/').pop()).join(', ')}]`);
 
 const sessionRows = sessionFiles.flatMap(rowsOf);
@@ -58,20 +60,26 @@ const byRun = new Map();
 for (const row of sessionRows) {
   (byRun.get(row.run) ?? byRun.set(row.run, []).get(row.run)).push(row);
 }
-claim('exactly two session runs', byRun.size === 2);
+claim('one unique run per session opening', byRun.size === expectedRuns);
 const runs = [...byRun.entries()].map(([id, rows]) => ({ id,
   start: rows.find(r => r.event === 'run' && r.state === 'start'),
   end: rows.find(r => r.event === 'run' && r.state === 'end'), rows,
   file: sessionFiles.find(f => rowsOf(f).some(r => r.run === id)) }));
-const first = runs.find(r => !r.start.data.links);
-const second = runs.find(r => r.start.data.links);
-claim('second run links the first with continues_process',
-  Boolean(second && first && second.start.data.links.length === 1 &&
-    second.start.data.links[0].relation === 'continues_process' &&
-    second.start.data.links[0].trace === first.start.trace &&
-    second.start.data.links[0].run === first.id),
-  second ? JSON.stringify(second.start.data.links) : 'no linked run');
-claim('both runs paired with session ids and ok outcomes',
+const forReason = reason => runs.find(r => r.start.data.env['session.start_reason'] === reason);
+const first = forReason('startup'), second = forReason('new');
+const linked = (r, parent, relation) => Boolean(r && parent && r.start.data.links?.length === 1
+    && isDeepStrictEqual(r.start.data.links[0], { relation, trace: parent.start.trace, run: parent.id }));
+claim('/new starts a fresh unparented trace with a continues_process link to the prior run',
+  linked(second, first, 'continues_process') && second.start.trace !== first.start.trace && second.start.parent === null);
+if (run === 'b') {
+  const fork = forReason('fork'), resume = forReason('resume');
+  claim('/fork starts a fresh unparented trace and links its source',
+    linked(fork, second, 'forked_from') && fork.start.trace !== second.start.trace && fork.start.parent === null);
+  claim('resume continues the destination startup root, not the outgoing fork',
+    linked(resume, first, 'continues_session') && resume.start.trace === first.start.trace
+    && resume.start.parent === first.start.span && resume.start.data.sessionId === first.start.data.sessionId);
+}
+claim('every run paired with a session id and ok outcome',
   runs.every(r => r.end && r.end.outcome === 'ok' && typeof r.start.data.sessionId === 'string'));
 claim('session envelope carries the expected host tool',
   runs.every(r => r.start.tool === expectedEnvelope && r.start.tool_version ===
@@ -85,16 +93,16 @@ claim('session envelope carries the expected host tool',
 // resolved to committed or installed files, never invented.
 const ownHash = sha256File(ownVocab);
 const convHash = sha256File(convVocab);
-claim('both run starts list the recorder vocabulary with its exact byte hash',
+claim('all run starts list the recorder vocabulary with its exact byte hash',
   runs.every(r => (r.start.data.vocabularies ?? []).some(v =>
     v.tool === 'flattrace-pi' && v.version === pkg.version && v.sha256 === ownHash)));
-claim('both run starts list the conventions vocabulary with its exact byte hash',
+claim('all run starts list the conventions vocabulary with its exact byte hash',
   runs.every(r => (r.start.data.vocabularies ?? []).some(v =>
     v.tool === 'flattrace-conventions' && v.sha256 === convHash)),
   convVocab.split('/').slice(-3).join('/'));
 if (run === 'b') {
   const secondHash = sha256File(secondVocab);
-  claim('both run starts list the second vocabulary with its exact byte hash',
+  claim('all run starts list the second vocabulary with its exact byte hash',
     runs.every(r => (r.start.data.vocabularies ?? []).some(v =>
       v.tool === 'proof-second' && v.sha256 === secondHash)));
   claim('no late vocabulary leaked into the flushed run starts',
@@ -205,8 +213,19 @@ if (!outerNested || outerNestedEnd?.outcome !== 'ok' || !innerSpanRow) {
 
 // Custom run-pointer entries in the journals.
 const pointers = sessionRecords.filter(r => r.type === 'custom' && r.customType === 'flattrace-pi/v1');
-claim('run-pointer custom entries name both session runs', runs.every(r =>
-  pointers.some(p => p.data?.run === r.id && p.data?.trace === r.start.trace)));
+claim('all run declarations match read-back trace/root, file identity, and header process facts', runs.every(r => {
+  const st = statSync(r.file, { bigint: true });
+  const p = pointers.find(p => p.data?.run === r.id && p.data?.sessionId === r.start.data.sessionId)?.data;
+  return p?.path === r.file && p.trace === r.start.trace && p.span === r.start.span
+    && p.traceparent?.split('-')[2] === r.start.span
+    && r.start.data.fileIdentity === undefined
+    && p.process?.pid === r.start.data.pid && typeof p.process?.host === 'string'
+    && isDeepStrictEqual(p.process, r.start.data.process)
+    && isDeepStrictEqual(p.fileIdentity, { dev: String(st.dev), ino: String(st.ino) });
+}));
+claim('finalized native model output preserves raw finish and known image usage', runs.every(r =>
+  r.rows.some(row => row.event === 'pi.model' && row.state === 'end' && row.data.usagePresent === true
+    && row.data.rawStopReason === 'fixture_finish' && row.data.imageOutputTokens === 0)));
 
 // Privacy: the canary value echoed by bash must be absent from every trace.
 const canary = `canary-value-${run}-9f3c1e`;
@@ -214,8 +233,8 @@ claim('no canary value in trace bytes', !traceFiles.some(f => readFileSync(f, 'u
 claim('no argv stored at the default level', ![...sessionRows, ...childFiles.flatMap(rowsOf)]
   .some(r => r.event === 'action'));
 
-// Run b: nested spans plus a point through the public API, in both sessions,
-// and a live annotation in the convention shape through the shared helper.
+// Run b: overlapping public siblings, both registration boundaries, and a
+// live annotation in the convention shape through the shared helper.
 if (run === 'b') {
   const annotations = sessionRows.filter(x => x.event === 'annotation'
     && x.data.label === 'proof-second-saw-turn');
@@ -234,19 +253,25 @@ if (run === 'b') {
       && typeof s.data.input_sha256 === 'string'
       && !('targetEntryId' in s.data) && !('targetSpanId' in s.data) && !('detectorVersion' in s.data)),
     `${annotateStarts.length} annotate span(s)`);
+  claim('first extension actually queued before the recorder was evaluated', Boolean(first?.rows.some(
+    r => r.event === 'proofsecond.note' && r.data.where === 'queued_before_recorder')));
+  claim('session_start drained the grader queued after recorder evaluation', runs.every(r => r.rows.some(
+    row => row.event === 'verdict' && row.data.grader?.name === 'proof-startup-grade')));
   const nested = runs.map(r => {
     const outer = r.rows.filter(x => x.event === 'proofsecond.outer');
     return outer.filter(o => {
       if (o.state !== 'start') return false;
-      const inner = r.rows.find(x => x.event === 'proofsecond.inner' && x.state === 'start' && x.parent === o.span);
-      const innerEnd = inner && r.rows.find(x => x.event === 'proofsecond.inner' && x.state === 'end' && x.span === inner.span);
-      const point = inner && r.rows.find(x => x.event === 'proofsecond.note' && x.state === 'point' &&
-        x.data.where === 'withSpan-nested' && x.span === inner.span && x.parent === o.span);
       const outerEnd = r.rows.find(x => x.event === 'proofsecond.outer' && x.state === 'end' && x.span === o.span);
-      return inner && innerEnd?.outcome === 'ok' && point && outerEnd?.outcome === 'ok';
+      const children = r.rows.filter(x => x.event === 'proofsecond.inner' && x.state === 'start' && x.parent === o.span);
+      return outerEnd?.outcome === 'ok' && children.length === 2 && ['nested', 'parallel'].every(where => {
+        const inner = children.find(x => x.data.where === where);
+        const innerEnd = r.rows.find(x => x.event === 'proofsecond.inner' && x.state === 'end' && x.span === inner?.span);
+        return innerEnd?.outcome === 'ok' && children.every(c => c.seq < innerEnd.seq) && r.rows.some(
+          x => x.event === 'proofsecond.note' && x.data.where === `withSpan-${where}` && x.span === inner?.span && x.parent === o.span);
+      });
     });
   });
-  claim('both sessions carry nested public-API spans with an inner point, all ok',
+  claim('every run carries overlapping public siblings with matching parents, points and successful ends',
     nested.every(list => list.length >= 1),
     nested.map((list, i) => `run${i}:${list.length}`).join(' '));
   claim('second extension point and detector turn observed', sessionRows.some(
@@ -265,7 +290,7 @@ if (run === 'b') {
       childStart.tool === 'proof-child' && childStart.tool_version === '0.1.0'));
   claim('child run manifest lists the child vocabulary with its exact byte hash',
     (childStart?.data.vocabularies ?? []).some(v => v.tool === 'proof-child' && v.sha256 === childHash));
-  const parentRun = runs.find(r => r.start.trace === childStart?.trace);
+  const parentRun = runs.find(r => r.start.trace === childStart?.trace && r.rows.some(x => x.span === childStart?.parent));
   const parentSpan = parentRun?.rows.find(x => x.span === childStart?.parent);
   claim('child run parents to a live span of its traceparent run',
     Boolean(childStart?.parent && parentRun && parentSpan &&
@@ -273,7 +298,7 @@ if (run === 'b') {
     childStart ? `parent=${childStart.parent} trace=${String(childStart.trace).slice(0, 8)}` : 'no child start');
 }
 
-// The 0.3.0 union checker (repeatable --events) over every run file, on both
+// The union checker (repeatable --events) over every run file, on both
 // the Rust CLI and the Python checker. Positive: each file passes with
 // exactly the vocabularies its manifest lists. Negative (b only): adding an
 // unlisted vocabulary file must fail and name the extra file.
@@ -284,7 +309,7 @@ const checkOne = (cli, file, events) => {
     : [pythonBin, '-m', 'flattrace', 'check', file, ...events.flatMap(e => ['--events', e])];
   if (!args[0]) return { ok: false, out: `${cli} checker path not provided (set PROOF_CHECK_RUST/PROOF_CHECK_PY)` };
   const done = spawnSync(args[0], args.slice(1), { encoding: 'utf8' });
-  const out = `${(done.stdout ?? '').trim()}${done.stderr ? `\n${String(done.stderr).trim()}` : ''}`.trim();
+  const out = done.error?.message ?? `${(done.stdout ?? '').trim()}${done.stderr ? `\n${String(done.stderr).trim()}` : ''}`.trim();
   return { ok: done.status === 0, out: out || `(exit ${done.status})` };
 };
 const positiveSets = [

@@ -92,6 +92,33 @@ test('configureHost validates names and enforces load-time phase', t => {
   assert.throws(() => api.configureHost({ tool: 'first-host', toolVersion: '2.0.0' }), /host conflict/);
 });
 
+test('parallel withSpan siblings isolate caller and nested async context', async t => {
+  const dir = setup(t, 'withspan-parallel-');
+  trace.ensureTrace();
+  const { promise: bothStarted, resolve } = Promise.withResolvers();
+  let arrivals = 0;
+  await api.withSpan('t.outer', async outer => {
+    const child = name => api.withSpan('t.inner', { where: name }, async span => {
+      if (++arrivals === 2) resolve();
+      await bothStarted;
+      assert.equal(api.currentSpan()?.span, span.span);
+      globalThis.__flattrace_pi.emitPoint('t.note', { where: name });
+      return 'ok';
+    });
+    const a = child('a');
+    const caller = api.currentSpan()?.span;
+    await Promise.all([a, child('b')]);
+    assert.equal(caller, outer.span, 'opening a child did not mutate the caller');
+    return 'ok';
+  });
+  trace.shutdownTrace();
+  const rows = rowsOf(dir);
+  const outer = rows.find(row => row.event === 't.outer' && row.state === 'start');
+  const children = rows.filter(row => row.event === 't.inner' && row.state === 'start');
+  assert.deepEqual(children.map(row => row.parent), [outer.span, outer.span]);
+  for (const child of children) assert.ok(rows.some(row => row.event === 't.note' && row.span === child.span && row.data.where === child.data.where));
+});
+
 test('withSpan nests, reports outcomes, and routes points inside', async t => {
   const dir = setup(t, 'withspan-');
   trace.ensureTrace({ sessionId: 's1' });

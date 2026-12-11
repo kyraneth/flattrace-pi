@@ -11,6 +11,13 @@ export default async function (pi) {
   const { createAssistantMessageEventStream, getModel } = await import(pathToFileURL(process.env.PROOF_PI_AI).href);
   const workspaceFile = process.env.PROOF_WORKSPACE_FILE;
   const skillFile = process.env.PROOF_SKILL_FILE;
+  if (process.env.PROOF_QUEUE_GRADER === '1') {
+    // Loaded after the recorder module but before Pi's session_start. A
+    // separate queued kind proves the second drain, not just module load.
+    (globalThis[Symbol.for('flattrace.pi.pending')] ??= []).push({ kind: 'grader', entry: {
+      name: 'proof-startup-grade', kind: 'code', version: '1.0.0', run: () => ({ score: 1 }),
+    } });
+  }
 
   pi.registerTool({ name: 'prove_late', label: 'Late registration probe',
     description: 'Proof-only: attempts a vocabulary registration after the writer opened',
@@ -81,8 +88,8 @@ export default async function (pi) {
           ? [{ type: 'toolCall', id: 'proof-late', name: 'prove_late', arguments: {} }]
           : [{ type: 'text', text: 'fixture reply: prompt observed' }];
       const message = { role: 'assistant', content, api: model.api, provider: model.provider, model: model.id,
-        stopReason: (withTools || withLate || withInstall) ? 'toolUse' : 'stop', timestamp: Date.now(),
-        usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2,
+        stopReason: (withTools || withLate || withInstall) ? 'toolUse' : 'stop', rawStopReason: 'fixture_finish', timestamp: Date.now(),
+        usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, imageOutput: 0, totalTokens: 2,
           cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } } };
       queueMicrotask(async () => {
         await options.onPayload?.({ messages: [{ content: 'payload' }] }, model);
